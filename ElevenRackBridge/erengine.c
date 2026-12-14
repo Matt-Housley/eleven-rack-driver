@@ -866,7 +866,16 @@ int main(int argc,char**argv){
     io_service_t svc=IOServiceGetMatchingService(kIOMainPortDefault,m);
     if(!svc){printf("  Eleven Rack not found — plug it in.\n");return 1;}
     IOUSBDeviceInterface500 **dev=openDevice(svc);IOObjectRelease(svc); if(!dev)return 2;
-    IOReturn r=(*dev)->USBDeviceOpen(dev); if(r==kIOReturnExclusiveAccess)r=(*dev)->USBDeviceOpenSeize(dev);
+    // Log which open path is taken: the seize fallback should only fire when a
+    // stale owner (e.g. an orphaned engine) still holds the device, and without
+    // this there is no field data on whether it ever does.
+    IOReturn r=(*dev)->USBDeviceOpen(dev);
+    if(r==kIOReturnSuccess) printf("  USB open: plain USBDeviceOpen OK\n");
+    else if(r==kIOReturnExclusiveAccess){
+        printf("  USB open: device held by another client (exclusive access) — trying USBDeviceOpenSeize\n");
+        r=(*dev)->USBDeviceOpenSeize(dev);
+        printf("  USB open: USBDeviceOpenSeize 0x%x %s\n", r, r==kIOReturnSuccess?"OK":"(failed)");
+    }
     if(r!=kIOReturnSuccess){printf("  open failed 0x%x\n",r);return 3;}
     // Manual recovery ("Restart Engine" while the device is faulted): port-reset
     // the device and exit; the app relaunches a normal engine once it re-appears.

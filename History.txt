@@ -22,7 +22,10 @@ Audio engine
         the software equivalent of unplugging it) and exits with code 7;
       * aborts and drains in-flight transfers before releasing the device;
       * runs its USB thread with real-time scheduling so it isn't starved when the
-        system is busy (disable with ER_NO_RT=1).
+        system is busy (disable with ER_NO_RT=1);
+      * logs which USB open path it took (plain open, or the seize fallback when
+        another client holds the device), so field logs show whether the
+        fallback ever fires.
 Core Audio plug-in
   - The IO thread no longer calls shm_open/mmap/os_log on every cycle while the
     engine is down (throttled to ~2/s, no logging) — a likely contributor to
