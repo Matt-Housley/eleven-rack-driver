@@ -5,6 +5,34 @@ The version number here matches the installer in dist/ (ElevenRackDriver-<versio
 and the app's CFBundleShortVersionString. Newest release first.
 
 
+Unreleased  —  USB error recovery (GitHub issue #1)
+------------------------------------------------------------
+Audio engine
+  - Fixed audio dropping to "Device not connected" with only a power-cycle
+    recovering it. Any isochronous transfer error (e.g. a USB "transaction error"
+    on the capture endpoint 0x83) made the engine exit; the app relaunched it every
+    ~2.3 s, it hit the same error, and the device itself was never reset.
+    The engine now:
+      * skips bad microframes and tolerates transient request errors;
+      * re-syncs to the bus when it falls behind (previously fatal), and no longer
+        silently loses playback requests when a submit fails;
+      * restarts the streams in-process (re-asserting clock + rate) after
+        sustained errors or a capture stall;
+      * if that fails 3 times in 30 s, re-enumerates the device (a USB port reset —
+        the software equivalent of unplugging it) and exits with code 7;
+      * aborts and drains in-flight transfers before releasing the device;
+      * runs its USB thread with real-time scheduling so it isn't starved when the
+        system is busy (disable with ER_NO_RT=1).
+Core Audio plug-in
+  - The IO thread no longer calls shm_open/mmap/os_log on every cycle while the
+    engine is down (throttled to ~2/s, no logging) — a likely contributor to
+    "ClientHALIODurationExceededBudget" overloads.
+Menu-bar app
+  - New status "Device not responding — recovering" when the Eleven Rack is
+    connected but streaming keeps failing. Engine relaunches after a streaming
+    failure back off 2 → 30 s. "Restart Engine" becomes "Reset Device" in that
+    state and port-resets the device before relaunching.
+
 1.0.2  —  2026-08-10  —  General-purpose playback dropout fix
 ------------------------------------------------------------
 Audio (the headline fix)

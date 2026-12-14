@@ -313,6 +313,25 @@ static void TryAttachRing()
                       er_load32(&sRing->sampleRate));
 }
 
+/**
+ * @brief Real-time-safe variant of ::TryAttachRing for the IO thread.
+ *
+ * Attaching means @c shm_open + @c mmap (and the logging variant an @c os_log) —
+ * system calls that must not run on every IO cycle. While the engine is down the
+ * old code retried them every cycle, which can blow the IO deadline and trigger
+ * coreaudiod's "ClientHALIODurationExceededBudget" overload. Retry at most every
+ * ~0.5 s here, and never log from the IO thread.
+ */
+static void TryAttachRingFromIO()
+{
+    if (sRing) return;
+    static UInt64 sNextTry = 0;
+    UInt64 now = mach_absolute_time();
+    if (now < sNextTry) return;
+    sNextTry = now + (UInt64)(sHostTicksPerFrame * sSampleRate * 0.5);
+    sRing = er_ring_attach();
+}
+
 /** @brief Detach from the shared ring (does not remove the shared name). */
 static void DetachRing()
 {
@@ -1371,7 +1390,7 @@ static OSStatus ERP_DoIOOperation(AudioServerPlugInDriverRef,
     // before it becomes the byte count.
     size_t bytes  = (size_t)inIOBufferFrameSize * numCh * sizeof(float);
 
-    if (!sRing) TryAttachRing();   // app may have started after StartIO
+    if (!sRing) TryAttachRingFromIO();   // app may have started after StartIO (throttled, no syscalls per cycle)
 
     if (inStreamObjectID == kObjectID_Stream_Input) {
         // Capture: pull frames the app's USB engine wrote into the input ring.

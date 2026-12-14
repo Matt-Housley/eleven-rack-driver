@@ -46,6 +46,8 @@
 #include <CoreAudio/CoreAudio.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <mach/thread_policy.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdbool.h>
@@ -88,7 +90,49 @@ static UInt8 gOutPipe=0;          /**< Pipe index of the isoc OUT endpoint. */
 static UInt16 gInReqLen=MAX_PKT;  /**< Per-frame request length for capture (endpoint maxPacket). */
 static UInt64 gInFrame=0;         /**< Next bus (millisecond) frame to schedule capture from. */
 static UInt64 gOutFrame=0;        /**< Next bus (millisecond) frame to schedule playback from. */
-static volatile sig_atomic_t gStop=0; /**< Set on error or SIGINT to stop the run loop. */
+static volatile sig_atomic_t gStop=0; /**< Set on a fatal error or SIGINT/SIGTERM to stop the run loop. */
+
+/**
+ * @name Stream health and recovery
+ * Isochronous transfers are allowed to fail occasionally (a missed microframe, a
+ * bus hiccup, the engine thread being starved for a few ms). Previously any
+ * non-success completion stopped the engine, the app relaunched it, the relaunch
+ * hit the same condition, and the result was an endless ~2.3 s restart loop that
+ * never touched the device itself. Now:
+ *  1. per-frame errors are skipped and transient request errors tolerated;
+ *  2. a request scheduled too late (we fell behind the bus) is re-synced to the
+ *     current bus frame instead of being treated as fatal;
+ *  3. sustained errors or a capture stall restart the streams in-process (abort,
+ *     alt 0, re-assert clock + rate, alt 1, re-arm) — see ::beginRecovery;
+ *  4. if that keeps failing, the engine re-enumerates the device (a USB port
+ *     reset — the software equivalent of unplug/replug) and exits with
+ *     ::EXIT_DEVICE_RESET so the app relaunches it against the fresh device.
+ * @{
+ */
+#define ERR_REQ_LIMIT       48    /**< Consecutive capture requests with no good data (~96 ms) → recovery. */
+#define SCHED_LEAD          25    /**< Bus frames (ms) ahead of "now" to (re)schedule isoc from. */
+#define STALL_SECS          1.0   /**< No captured frames for this long while streaming → recovery. */
+#define START_GRACE_SECS    2.0   /**< Stall watchdog grace after a stream (re)start. */
+#define MAX_RECOVERIES      3     /**< In-process restarts allowed per ::RECOVERY_WINDOW before a device reset. */
+#define RECOVERY_WINDOW     30.0  /**< Seconds over which ::MAX_RECOVERIES is counted. */
+#define DRAIN_TIMEOUT_SECS  2.0   /**< In-flight requests must drain within this long, else device reset. */
+#define EXIT_STREAM_FAILED  6     /**< Exit code: streaming failed and no device reset was issued. */
+#define EXIT_DEVICE_RESET   7     /**< Exit code: streaming failed; the device was re-enumerated. */
+static int      gConsecErrReqs=0;   /**< Consecutive capture requests that delivered no good frame. */
+static unsigned long gFrameErrs=0;  /**< Capture microframes skipped for a bad per-frame status. */
+static unsigned long gReqErrs=0;    /**< Capture requests that completed with an error status. */
+static unsigned long gOutErrs=0;    /**< Playback requests that completed with an error status. */
+static unsigned long gResyncs=0;    /**< Times a request was re-synced to the bus after falling behind. */
+static unsigned long gRecoveries=0; /**< In-process stream restarts performed. */
+static int      gWantReset=0;       /**< Re-enumerate the device during teardown. */
+static int      gExitCode=0;        /**< Process exit code (0 = clean stop). */
+static double   gStreamStart=0;     /**< CFAbsoluteTime of the last stream (re)start. */
+static double   gDrainStart=0;      /**< CFAbsoluteTime a drain (rate change / recovery) began. */
+static double   gLastProgress=0;    /**< CFAbsoluteTime capture last advanced. */
+static unsigned long long gLastSF=0;/**< ::gSFCount at ::gLastProgress. */
+static double   gRecoveryTimes[MAX_RECOVERIES]; /**< Ring of recent recovery times. */
+static int      gRecoveryIdx=0;     /**< Next slot in ::gRecoveryTimes. */
+/** @} */
 
 /** @brief One isoc request: a frame list plus its data buffer. */
 typedef struct { IOUSBIsocFrame fr[FPR]; UInt8 *data; } Req;
@@ -125,7 +169,7 @@ static int      gPriming=0;                   /**< Prebuffering: emit silence un
  * @{
  */
 static volatile int gInFlight=0;   /**< Count of armed-but-not-completed isoc requests. */
-static volatile int gRateState=0;  /**< 0 = normal, 1 = draining for a pending rate change. */
+static volatile int gRateState=0;  /**< 0 = normal, 1 = draining for a rate change, 2 = draining for a stream recovery. */
 static uint32_t gPendingRate=0;    /**< Target rate to apply once drained. */
 /** @} */
 
@@ -384,6 +428,24 @@ static void feedBytes(const UInt8 *p,int len){
 static void armIn(Req*);
 static void armOut(Req*);
 static void reconfigure(void);
+static void beginRecovery(const char *why);
+
+/** @brief Wall-clock seconds (for the watchdog / recovery bookkeeping, not audio timing). */
+static inline double nowSecs(void){ return CFAbsoluteTimeGetCurrent(); }
+
+/** @brief Current USB bus frame number (milliseconds) as seen by the capture interface. */
+static UInt64 busFrame(void){ UInt64 b=0; AbsoluteTime at; (*gIn)->GetBusFrameNumber(gIn,&b,&at); return b; }
+
+/**
+ * @brief Give up on in-process recovery: stop the run loop and have teardown
+ *        re-enumerate (port-reset) the device so the next engine starts clean.
+ */
+static void fatalStream(const char *why){
+    if(gStop) return;
+    printf("  stream failed (%s) — resetting the USB device\n", why); fflush(stdout);
+    gWantReset=1; gExitCode=EXIT_DEVICE_RESET;
+    gStop=1; CFRunLoopStop(CFRunLoopGetCurrent());
+}
 
 /**
  * @brief Completion callback for a capture request.
@@ -398,18 +460,35 @@ static void reconfigure(void);
  */
 static void inDone(void *rc,IOReturn res,void*a0){(void)a0;Req*r=(Req*)rc;
     gInFlight--;
-    if(gRateState){ if(gInFlight<=0) reconfigure(); return; }   // draining for rate change
-    if(res!=kIOReturnSuccess&&res!=kIOReturnUnderrun){gStop=1;CFRunLoopStop(CFRunLoopGetCurrent());return;}
+    if(gStop) return;                                            // shutting down: let it drain
+    if(gRateState){ if(gInFlight<=0) reconfigure(); return; }   // draining for rate change / recovery
+    // We only abort pipes ourselves while draining or stopping; an abort seen here
+    // means the stack tore the transfer down under us — restart the streams.
+    if(res==kIOReturnAborted){ beginRecovery("capture aborted"); return; }
     // The isoc stack writes each frame's data at a FIXED stride equal to the
     // requested per-frame size (frReqCount = gInReqLen), regardless of how many
     // bytes actually arrived. So frame f is at r->data + f*gInReqLen — NOT
     // contiguous, and NOT f*MAX_PKT.
-    for(int f=0;f<FPR;f++){int len=r->fr[f].frActCount; if(len<=0) continue;
+    // A single bad microframe (e.g. a USB "transaction error") is normal on a busy
+    // bus: skip it and keep the rest of the request rather than stopping.
+    int good=0, bad=0;
+    for(int f=0;f<FPR;f++){int len=r->fr[f].frActCount; IOReturn fs=r->fr[f].frStatus;
+        if(fs!=kIOReturnSuccess && fs!=kIOReturnUnderrun){ gFrameErrs++; bad++; continue; }
+        if(len<=0) continue;
+        if(len>(int)gInReqLen) len=gInReqLen;
+        if(len>MAX_PKT) len=MAX_PKT;                              // never overrun feedBytes' scratch
         UInt8 *fp = r->data + (size_t)f*gInReqLen;
+        good++;
         if(gFramesFile){ uint16_t L=(uint16_t)len; fwrite(&L,2,1,gFramesFile); fwrite(fp,1,len,gFramesFile); gFrameCount++; }
         else feedBytes(fp,len);
     }
-    if(!gStop)armIn(r);
+    int reqErr = (res!=kIOReturnSuccess && res!=kIOReturnUnderrun);
+    if(reqErr) gReqErrs++;
+    if(good) gConsecErrReqs=0;
+    else if((reqErr || bad) && ++gConsecErrReqs>=ERR_REQ_LIMIT){
+        beginRecovery("sustained capture transaction errors"); return;
+    }
+    armIn(r);
 }
 
 /** @brief Nominal output sample-frames per microframe at 48 kHz (48000/8000). */
@@ -426,10 +505,12 @@ static void inDone(void *rc,IOReturn res,void*a0){(void)a0;Req*r=(Req*)rc;
  * @param a0   Unused.
  */
 static void outDone(void *rc,IOReturn res,void*a0){(void)a0;Req*r=(Req*)rc;
-    (void)res;
     gInFlight--;
+    if(gStop) return;
     if(gRateState){ if(gInFlight<=0) reconfigure(); return; }
-    if(!gStop)armOut(r);
+    if(res==kIOReturnAborted){ beginRecovery("playback aborted"); return; }
+    if(res!=kIOReturnSuccess && res!=kIOReturnUnderrun) gOutErrs++;   // transient: keep going
+    armOut(r);
 }
 
 /**
@@ -443,10 +524,24 @@ static void outDone(void *rc,IOReturn res,void*a0){(void)a0;Req*r=(Req*)rc;
 
 /**
  * @brief Arm a capture request and schedule it on the isoc IN pipe.
+ * If the scheduled frame is already in the past (the engine was starved for longer
+ * than the in-flight window), re-sync to the current bus frame and retry once;
+ * any other submit failure starts a stream recovery rather than killing the engine.
+ *
  * @param r  Capture request to (re)submit.
  */
 static void armIn(Req*r){ for(int f=0;f<FPR;f++){r->fr[f].frReqCount=gInReqLen;r->fr[f].frActCount=0;r->fr[f].frStatus=0;}
-    if((*gIn)->ReadIsochPipeAsync(gIn,gInPipe,r->data,gInFrame,FPR,r->fr,inDone,r)!=kIOReturnSuccess){gStop=1;CFRunLoopStop(CFRunLoopGetCurrent());return;} gInFrame+=FRAME_MS; gInFlight++; }
+    IOReturn kr=(*gIn)->ReadIsochPipeAsync(gIn,gInPipe,r->data,gInFrame,FPR,r->fr,inDone,r);
+    if(kr==kIOReturnIsoTooOld){
+        gInFrame=busFrame()+SCHED_LEAD; gResyncs++;
+        kr=(*gIn)->ReadIsochPipeAsync(gIn,gInPipe,r->data,gInFrame,FPR,r->fr,inDone,r);
+    }
+    if(kr!=kIOReturnSuccess){
+        printf("  capture submit failed: 0x%x\n",kr); fflush(stdout);
+        beginRecovery("capture submit failed");
+        return;
+    }
+    gInFrame+=FRAME_MS; gInFlight++; }
 
 /**
  * @brief Arm a playback request: pull output frames from the ring, encode, submit.
@@ -518,7 +613,28 @@ static void armOut(Req*r){
         r->fr[f].frReqCount=bytes; r->fr[f].frActCount=0; r->fr[f].frStatus=0;
         off+=bytes;
     }
-    if((*gOut)->WriteIsochPipeAsync(gOut,gOutPipe,r->data,gOutFrame,FPR,r->fr,outDone,r)!=kIOReturnSuccess){return;} gOutFrame+=FRAME_MS; gInFlight++; }
+    // Same late-schedule handling as armIn. Previously a failed submit returned
+    // silently, permanently losing that request from the pool (playback slowly
+    // starved); now it re-syncs, and otherwise restarts the streams.
+    IOReturn kr=(*gOut)->WriteIsochPipeAsync(gOut,gOutPipe,r->data,gOutFrame,FPR,r->fr,outDone,r);
+    if(kr==kIOReturnIsoTooOld){
+        gOutFrame=busFrame()+SCHED_LEAD; gResyncs++;
+        kr=(*gOut)->WriteIsochPipeAsync(gOut,gOutPipe,r->data,gOutFrame,FPR,r->fr,outDone,r);
+    }
+    if(kr!=kIOReturnSuccess){
+        printf("  playback submit failed: 0x%x\n",kr); fflush(stdout);
+        beginRecovery("playback submit failed");
+        return;
+    }
+    gOutFrame+=FRAME_MS; gInFlight++; }
+
+/** @brief Arm the whole request pool, stopping early if a submit failure began a recovery. */
+static void armAll(void){
+    for(int i=0;i<N_REQ;i++){
+        if(gStop||gRateState) return; armOut(&gOutReqs[i]);
+        if(gStop||gRateState) return; armIn(&gInReqs[i]);
+    }
+}
 
 /* ---------------------------------------------------------------------- WAV */
 
@@ -594,16 +710,48 @@ static void startMonitor(double rate){
  * resets the capture de-interleave phase and scheduling, and re-arms all requests.
  */
 static void reconfigure(void){
+    if(gStop) return;
+    int recovering = (gRateState==2);
     (*gIn)->SetAlternateInterface(gIn,0); (*gOut)->SetAlternateInterface(gOut,0);
+    // A recovery re-asserts the clock source too: the device may have lost it.
+    if(recovering) setClockSource(gDev,gClockSrc);
     setSampleRate(gDev,gPendingRate); gHwRate=gPendingRate; gOutAccum=0; gPlayInit=0;
     (*gIn)->SetAlternateInterface(gIn,ER_ALT); (*gOut)->SetAlternateInterface(gOut,ER_ALT);
     UInt16 im=0; gInPipe=findPipe(gIn,true,&im); gOutPipe=findPipe(gOut,false,NULL);
+    if(!gInPipe||!gOutPipe){ gRateState=0; fatalStream("isoc pipes missing after restart"); return; }
     gWordPhase=0; gCarryN=0;                        // reset capture de-interleave phase
-    UInt64 bus=0;AbsoluteTime at;(*gIn)->GetBusFrameNumber(gIn,&bus,&at); gInFrame=gOutFrame=bus+25;
-    gRateState=0;
-    printf("  rate-follow: hardware clock -> %u Hz (streams restarted)\n",gPendingRate); fflush(stdout);
+    gInFrame=gOutFrame=busFrame()+SCHED_LEAD;
+    gRateState=0; gConsecErrReqs=0;
+    gStreamStart=gLastProgress=nowSecs(); gLastSF=gSFCount;
+    if(recovering) printf("  recovery: streams restarted at %u Hz\n",gPendingRate);
+    else printf("  rate-follow: hardware clock -> %u Hz (streams restarted)\n",gPendingRate);
+    fflush(stdout);
     resetMeters();
-    for(int i=0;i<N_REQ;i++){armOut(&gOutReqs[i]);armIn(&gInReqs[i]);}
+    armAll();
+}
+
+/**
+ * @brief Restart both isoc streams in-process after sustained errors or a stall.
+ *
+ * Aborts the in-flight requests so they drain quickly, then ::reconfigure (run from
+ * the last completion, or the timer if nothing was in flight) re-applies clock +
+ * rate and re-arms at the current bus
+ * frame. More than ::MAX_RECOVERIES restarts within ::RECOVERY_WINDOW means the
+ * device itself is wedged, so escalate to a device reset (::fatalStream).
+ */
+static void beginRecovery(const char *why){
+    if(gStop || gRateState) return;          // already stopping / draining (a drain restarts the streams anyway)
+    if(!gRing){ gStop=1; CFRunLoopStop(CFRunLoopGetCurrent()); return; }   // file-dump modes: just stop
+    double t=nowSecs(); int recent=0;
+    for(int i=0;i<MAX_RECOVERIES;i++) if(gRecoveryTimes[i]>0 && t-gRecoveryTimes[i]<RECOVERY_WINDOW) recent++;
+    if(recent>=MAX_RECOVERIES){ fatalStream(why); return; }
+    gRecoveryTimes[gRecoveryIdx++ % MAX_RECOVERIES]=t; gRecoveries++;
+    printf("  stream error (%s): restarting streams [frame errs %lu, req errs %lu, out errs %lu, resyncs %lu]\n",
+           why,gFrameErrs,gReqErrs,gOutErrs,gResyncs); fflush(stdout);
+    gPendingRate=gHwRate; gRateState=2; gDrainStart=t;
+    (*gIn)->AbortPipe(gIn,gInPipe); (*gOut)->AbortPipe(gOut,gOutPipe);
+    // reconfigure() runs from the last completion, or from the rateFollow timer if
+    // nothing is in flight. Never call it from here: we may be inside armAll().
 }
 
 /**
@@ -614,10 +762,31 @@ static void reconfigure(void){
  * machine) so ::reconfigure can apply it safely between streams.
  */
 static void rateFollow(CFRunLoopTimerRef t,void*i){ (void)t;(void)i;
-    if(!gRing||!gDev||gRateState) return;
+    if(!gRing||!gDev||gStop) return;
+    double now=nowSecs();
+    // Watchdog 1: a drain (rate change / recovery) must complete. If in-flight
+    // requests never come back the device is not responding — reset it.
+    if(gRateState){
+        if(gInFlight<=0) reconfigure();      // nothing left to drain (e.g. every submit failed)
+        else if(now-gDrainStart>DRAIN_TIMEOUT_SECS) fatalStream("in-flight transfers never completed");
+        return;
+    }
+    // Watchdog 2: capture must keep advancing. Covers silent failure modes where
+    // completions stop arriving or every packet is empty/errored.
+    if(gSFCount!=gLastSF){ gLastSF=gSFCount; gLastProgress=now; }
+    else if(now-gStreamStart>START_GRACE_SECS && now-gLastProgress>STALL_SECS){
+        beginRecovery("capture stalled"); return;
+    }
+    // Periodic error summary (only when something changed) so the log shows
+    // transient USB trouble that was ridden out.
+    { static unsigned long seen=0; static double last=0;
+      unsigned long tot=gFrameErrs+gReqErrs+gOutErrs+gResyncs;
+      if(tot!=seen && now-last>5.0){ seen=tot; last=now;
+          printf("  usb: frame errs %lu, req errs %lu, out errs %lu, resyncs %lu, recoveries %lu\n",
+                 gFrameErrs,gReqErrs,gOutErrs,gResyncs,gRecoveries); fflush(stdout); } }
     uint32_t want=er_load32(&gRing->sampleRate);
     if(want!=gHwRate && (want==44100||want==48000||want==88200||want==96000)){
-        gPendingRate=want; gRateState=1;           // reconfigure() fires when gInFlight hits 0
+        gPendingRate=want; gRateState=1; gDrainStart=now;  // reconfigure() fires when gInFlight hits 0
     }
     // Publish the clock source + lock state for the app's indicator. Only POLL the device (a USB control
     // read) when the source is EXTERNAL — Internal has no Clock-Validity control, so publish "locked" once
@@ -639,6 +808,30 @@ static void rateFollow(CFRunLoopTimerRef t,void*i){ (void)t;(void)i;
  *  proceeds to teardown (stop isoc, SetAlternateInterface(0), close) so the USB
  *  device is released cleanly rather than left wedged by a hard kill. */
 static void onSig(int s){(void)s; gStop=1; CFRunLoopStop(CFRunLoopGetCurrent());}
+
+/**
+ * @brief Give the USB/run-loop thread real-time (time-constraint) scheduling.
+ *
+ * All isoc completions and re-arms run on this thread. At default priority it can
+ * be starved (busy DAW, coreaudiod overload, UI work) for longer than the
+ * in-flight window, after which every re-arm is "too old" and the stream
+ * collapses. One request spans 2 ms, so ask for a 2 ms period. Disable with
+ * `ER_NO_RT=1`.
+ */
+static void makeRealtime(void){
+    if(getenv("ER_NO_RT") && atoi(getenv("ER_NO_RT"))) return;
+    mach_timebase_info_data_t tb; mach_timebase_info(&tb);
+    double ticksPerMs = 1e6 * (double)tb.denom / (double)tb.numer;
+    thread_time_constraint_policy_data_t pol;
+    pol.period      = (uint32_t)(2.0 * ticksPerMs);
+    pol.computation = (uint32_t)(0.5 * ticksPerMs);
+    pol.constraint  = (uint32_t)(2.0 * ticksPerMs);
+    pol.preemptible = 1;
+    kern_return_t kr = thread_policy_set(pthread_mach_thread_np(pthread_self()),
+                                         THREAD_TIME_CONSTRAINT_POLICY,
+                                         (thread_policy_t)&pol, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+    printf("  real-time USB thread: %s\n", kr==KERN_SUCCESS ? "on" : "unavailable");
+}
 
 /**
  * @brief Program entry point: parse mode, claim the device, stream, and clean up.
@@ -674,7 +867,16 @@ int main(int argc,char**argv){
     if(!svc){printf("  Eleven Rack not found — plug it in.\n");return 1;}
     IOUSBDeviceInterface500 **dev=openDevice(svc);IOObjectRelease(svc); if(!dev)return 2;
     IOReturn r=(*dev)->USBDeviceOpen(dev); if(r==kIOReturnExclusiveAccess)r=(*dev)->USBDeviceOpenSeize(dev);
-    if(r!=kIOReturnSuccess){printf("  open failed 0x%x\n",r);return 3;} (*dev)->SetConfiguration(dev,1);
+    if(r!=kIOReturnSuccess){printf("  open failed 0x%x\n",r);return 3;}
+    // Manual recovery ("Restart Engine" while the device is faulted): port-reset
+    // the device and exit; the app relaunches a normal engine once it re-appears.
+    if(getenv("ER_USB_RESET") && atoi(getenv("ER_USB_RESET"))){
+        IOReturn rr=(*dev)->USBDeviceReEnumerate(dev,0);
+        printf("  USB device reset requested: re-enumerate 0x%x %s\n", rr, rr==kIOReturnSuccess?"OK":"(failed)");
+        (*dev)->USBDeviceClose(dev); (*dev)->Release(dev);
+        return EXIT_DEVICE_RESET;
+    }
+    (*dev)->SetConfiguration(dev,1);
     gDev=dev;
     uint8_t clk = getenv("ER_CLOCK")?atoi(getenv("ER_CLOCK")):1;   // 1=internal
     IOReturn cs=setClockSource(dev, clk); gClockSrc=(uint8_t)clk;
@@ -729,10 +931,12 @@ int main(int argc,char**argv){
     // frames don't go stale while we initialize (which stalls streaming).
     if(gMonitor){ printf("  decode: %d-word unit, lanes %d/%d\n",SF_WORDS,SF_LANE_L,SF_LANE_R); startMonitor(monRate); }
 
-    UInt64 bus=0;AbsoluteTime at;(*gIn)->GetBusFrameNumber(gIn,&bus,&at); gInFrame=gOutFrame=bus+25;
+    if(gRing) makeRealtime();
+    gInFrame=gOutFrame=busFrame()+SCHED_LEAD;
     uint64_t t0=mach_absolute_time();
+    gStreamStart=gLastProgress=nowSecs();
     resetMeters();
-    for(int i=0;i<N_REQ;i++){armOut(&gOutReqs[i]);armIn(&gInReqs[i]);}
+    armAll();
 
     signal(SIGINT,onSig);
     signal(SIGTERM,onSig);   // clean shutdown on app-quit / agent-stop, releasing the device
@@ -747,10 +951,24 @@ int main(int argc,char**argv){
         CFRunLoopRun();
     }
 
-    // teardown
+    // teardown: abort in-flight isoc and let the completions drain (they see gStop
+    // and don't re-arm) BEFORE leaving the streaming alt setting, so the device is
+    // released with no transfers outstanding rather than mid-stream.
+    gStop=1;
+    (*gIn)->AbortPipe(gIn,gInPipe); (*gOut)->AbortPipe(gOut,gOutPipe);
+    for(int i=0;i<50 && gInFlight>0;i++) CFRunLoopRunInMode(kCFRunLoopDefaultMode,0.01,true);
     (*gIn)->SetAlternateInterface(gIn,0);(*gOut)->SetAlternateInterface(gOut,0);
     (*gIn)->USBInterfaceClose(gIn);(*gOut)->USBInterfaceClose(gOut);
-    (*gIn)->Release(gIn);(*gOut)->Release(gOut);(*dev)->USBDeviceClose(dev);(*dev)->Release(dev);
+    (*gIn)->Release(gIn);(*gOut)->Release(gOut);
+    if(gWantReset){
+        // The streams could not be recovered in-process: re-enumerate the device
+        // (USB port reset + re-match — the software equivalent of unplugging it).
+        // The app relaunches the engine, which then opens the fresh device.
+        IOReturn rr=(*dev)->USBDeviceReEnumerate(dev,0);
+        printf("  USB device reset: re-enumerate 0x%x %s\n", rr, rr==kIOReturnSuccess?"OK":"(failed)");
+        if(rr!=kIOReturnSuccess) gExitCode=EXIT_STREAM_FAILED;
+    }
+    (*dev)->USBDeviceClose(dev);(*dev)->Release(dev);
 
     // measured capture rate = superframes / elapsed seconds
     mach_timebase_info_data_t tb; mach_timebase_info(&tb);
@@ -772,5 +990,6 @@ int main(int argc,char**argv){
     // keeps a valid mapping across restarts instead of orphaning onto a dead ring.
     if(gRing){ er_store32(&gRing->engineRunning,0); er_ring_close(gRing,0); }
     printf("  done.\n");
-    return 0;
+    fflush(stdout);
+    return gExitCode;
 }
