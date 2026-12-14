@@ -13,12 +13,14 @@ final class DriverModel: ObservableObject {
     enum Status {
         case active        // device connected, streaming
         case idleNoDevice  // engine up but Eleven Rack not connected
+        case deviceFault   // Eleven Rack connected (MIDI up) but audio streaming keeps failing
         case notRunning    // engine unavailable / not supervising
 
         var title: String {
             switch self {
             case .active: return "Active"
             case .idleNoDevice: return "Device not connected"
+            case .deviceFault: return "Device not responding — recovering"
             case .notRunning: return "Engine not running"
             }
         }
@@ -151,6 +153,9 @@ final class DriverModel: ObservableObject {
 
     private func pollStatus() {
         ring.attachIfNeeded()
+        // MIDI presence doubles as "the Eleven Rack is physically connected": its
+        // USB-MIDI interface is served by macOS independently of our audio engine.
+        midiPresent = MidiStatus.elevenRackPresent
 
         var ringSampleRate: UInt32 = 0
         // Require engineRunning: a ring can outlive its engine (valid magic, stale
@@ -169,7 +174,13 @@ final class DriverModel: ObservableObject {
             dropoutWarning = warnStreak >= Self.warnStreakToShow
             clockLocked = act.clockLocked
         } else {
-            status = (engine.supervising && engine.isEngineAvailable) ? .idleNoDevice : .notRunning
+            if engine.supervising && engine.isEngineAvailable {
+                // Device present but the engine keeps failing to stream: say so, rather
+                // than the misleading "not connected" (Restart Engine then resets USB).
+                status = (engine.consecutiveFailures > 0 && midiPresent) ? .deviceFault : .idleNoDevice
+            } else {
+                status = .notRunning
+            }
             inputLevels = Array(repeating: 0, count: ER.inputNames.count)
             outputLevels = Array(repeating: 0, count: ER.outputNames.count)
             dropoutWarning = false
@@ -188,7 +199,6 @@ final class DriverModel: ObservableObject {
             if ringSampleRate != 0 { sampleRate = ringSampleRate }
         }
 
-        midiPresent = MidiStatus.elevenRackPresent
         // Clear the cached value when the device goes away so the picker disables.
         // No MIDI is sent here — reads happen only on demand (refreshRigInput).
         if !midiPresent && rigInput != nil { rigInput = nil }

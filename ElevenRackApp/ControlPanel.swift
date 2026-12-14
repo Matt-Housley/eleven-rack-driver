@@ -171,7 +171,9 @@ struct ControlPanel: View {
             HStack {
                 Button("Audio MIDI Setup", action: onOpenAudioMIDISetup)
                 Spacer()
-                Button("Restart Engine", action: onRestartEngine)
+                // While the device is faulted, a restart also port-resets the USB device.
+                Button(model.status == .deviceFault ? "Reset Device" : "Restart Engine",
+                       action: onRestartEngine)
             }
             HStack {
                 Button("Uninstall…", role: .destructive, action: onUninstall)
@@ -191,6 +193,7 @@ struct ControlPanel: View {
         switch model.status {
         case .active: return .green
         case .idleNoDevice: return .orange
+        case .deviceFault: return .yellow
         case .notRunning: return .red
         }
     }

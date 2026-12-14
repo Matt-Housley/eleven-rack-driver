@@ -87,6 +87,10 @@ final class StatusController {
             button.contentTintColor = nil      // still inverts, just dimmed
             button.alphaValue = 0.45
             button.toolTip = "Eleven Rack — device not connected"
+        case .deviceFault:
+            button.contentTintColor = .systemOrange
+            button.alphaValue = 1.0
+            button.toolTip = "Eleven Rack — device not responding; recovering (Restart Engine resets USB)"
         case .notRunning:
             button.contentTintColor = .systemRed
             button.alphaValue = 1.0
